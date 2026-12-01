@@ -1,0 +1,210 @@
+# 路径：.github/workflows/build-lede-360v6-nowifi.yml
+# 机型：Qihoo 360V6（Qualcomm IPQ6000，qualcommax / ipq60xx）
+# 特点：编译期从源码层剔除无线驱动与 daemon，产出真正的无 WiFi 固件
+name: Build LEDE 360V6 (No WiFi)
+
+on:
+  workflow_dispatch:
+    inputs:
+      release:
+        description: '编译成功后发布 Release（手机可直接下载）'
+        type: boolean
+        default: true
+      with_luci:
+        description: '保留完整 LuCI（关掉则仅保留基础 luci-base）'
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 330
+    env:
+      DEVICE: qihoo_360v6
+
+    steps:
+      - name: 释放磁盘空间
+        run: |
+          set -x
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL \
+                      /usr/local/share/boost /usr/share/swift /usr/local/.ghcup /etc/mysql /etc/php 2>/dev/null || true
+          sudo apt-get clean
+          sudo rm -rf /var/lib/apt/lists/* 2>/dev/null || true
+          df -h /
+
+      - name: 检出源码
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: 安装编译依赖
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update -y
+          sudo DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=3 install -y \
+            ack antlr3 asciidoc autoconf automake autopoint bc binutils bison build-essential \
+            bzip2 ccache clang cmake cpio curl device-tree-compiler ecj fastjar flex gawk gettext \
+            genisoimage gcc-multilib g++-multilib git gnutls-dev gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev libmpc-dev \
+            libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev libreadline-dev libssl-dev \
+            libtool lld llvm lrzsz msmtp ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons squashfs-tools subversion \
+            swig texinfo uglifyjs upx-ucl unzip vim wget xmlto xxd zlib1g-dev zstd
+          for t in gcc g++ make python3 rsync unzip git dtc flex bison awk; do
+            command -v "$t" >/dev/null || { echo "::error::缺少工具 $t"; exit 1; }
+          done
+
+      - name: 取出无 WiFi 的三处改动（源码层剔除，不写进仓库）
+        run: |
+          set -euo pipefail
+          TMK=target/linux/qualcommax/Makefile
+          IMK=target/linux/qualcommax/image/ipq60xx.mk
+
+          cp "$TMK" /tmp/target.mk.bak
+          cp "$IMK" /tmp/ipq60xx.mk.bak
+
+          # 1) 目标默认包：去掉 ath11k 驱动与 hostapd/wpad daemon
+          sed -i -E 's/[[:space:]]*kmod-ath11k-ahb//; s/[[:space:]]*wpad-openssl//' "$TMK"
+          # 2) 360V6 设备包：去掉板载无线 BDF 数据
+          sed -i -E '/DEVICE_PACKAGES.*ipq-wifi-qihoo_360v6/d' "$IMK"
+
+          echo "===== 改动结果 ====="
+          grep -n "kmod-ath11k\|wpad" "$TMK" || echo "target Makefile 中已无 wifi 包"
+          grep -n -A 10 "define Device/qihoo_360v6" "$IMK"
+
+          # 断言：确认确实删掉了，别默默编出带 wifi 的固件
+          grep -q "kmod-ath11k-ahb" "$TMK" && { echo "::error::kmod-ath11k-ahb 未剔除"; exit 1; }
+          grep -q "wpad-openssl" "$TMK" && { echo "::error::wpad-openssl 未剔除"; exit 1; }
+          grep -q "ipq-wifi-qihoo_360v6" "$TMK" "$IMK" && { echo "::error::无线 BDF 包未剔除"; exit 1; }
+          echo "OK：三处无线依赖已全部剔除"
+
+      - name: 安装 Feeds
+        run: |
+          sed -i 's/^#src-git helloworld/src-git helloworld/' ./feeds.conf.default
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: 生成配置
+        run: |
+          set -euo pipefail
+          cat > .config <<'EOF'
+          CONFIG_TARGET_qualcommax=y
+          CONFIG_TARGET_qualcommax_ipq60xx=y
+          CONFIG_TARGET_qualcommax_ipq60xx_DEVICE_qihoo_360v6=y
+          CONFIG_TARGET_ROOTFS_SQUASHFS=y
+          CONFIG_TARGET_ROOTFS_INITRAMFS=y
+          CONFIG_CCACHE=y
+          EOF
+          if [ "${{ inputs.with_luci }}" = "false" ]; then
+            cat >> .config <<'EOF'
+          # CONFIG_PACKAGE_luci-app-ssr-plus is not set
+          # CONFIG_PACKAGE_luci-app-filetransfer is not set
+          # CONFIG_PACKAGE_luci-app-vsftpd is not set
+          EOF
+          fi
+          make defconfig
+
+          echo "===== 关键配置核对 ====="
+          grep -E '^CONFIG_TARGET_(qualcommax|qualcommax_ipq60xx_)' .config || true
+          echo "--- 无线相关是否已关闭 ---"
+          for p in kmod-ath11k-ahb kmod-ath11k-pci kmod-mac80211 kmod-cfg80211 wpad-openssl wpad-basic; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y" .config; then
+              echo "::warning::${p} 仍为 y（被其它包 select，驱动层已无 wifi）"
+            else
+              echo "OK  ${p} 未启用"
+            fi
+          done
+          grep -q "^CONFIG_PACKAGE_kmod-ath11k-ahb=y" .config && { echo "::error::ath11k 仍被选中，无 WiFi 目标失败"; exit 1; }
+          df -h /
+
+      - name: 恢复 ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-360v6-${{ github.run_id }}
+          restore-keys: |
+            ccache-360v6-
+
+      - name: 恢复 dl 缓存
+        uses: actions/cache@v4
+        with:
+          path: dl
+          key: dl-lede-${{ hashFiles('feeds.conf.default') }}-${{ github.run_id }}
+          restore-keys: |
+            dl-lede-
+
+      - name: 下载源码包（失败重试）
+        run: |
+          set -o pipefail
+          for i in 1 2 3; do
+            echo "== make download 第 $i 轮 =="
+            if make download -j"$(nproc)" 2>&1 | tail -n 40; then break; fi
+            sleep 15
+          done
+          make download -j1 V=s 2>&1 | tail -n 60
+
+      - name: 编译
+        run: |
+          set -o pipefail
+          make -j"$(nproc)" 2>&1 | tee build.log
+          if [ "${PIPESTATUS[0]}" -ne 0 ]; then
+            echo "::warning::并行编译失败，单线程重试定位"
+            make -j1 V=s 2>&1 | tee -a build.log
+          fi
+
+      - name: 汇总产物
+        run: |
+          find bin/targets/qualcommax/ipq60xx -maxdepth 1 -type f | sort
+          ls -lh bin/targets/qualcommax/ipq60xx/
+          cd bin/targets/qualcommax/ipq60xx && sha256sum *.bin *.itb 2>/dev/null | tee SHA256.txt
+
+      - name: 整理发布产物
+        run: |
+          mkdir -p release
+          cd bin/targets/qualcommax/ipq60xx
+          for f in *.bin *.itb *.tar SHA256.txt; do
+            [ -e "$f" ] || continue
+            cp -f "$f" "${GITHUB_WORKSPACE}/release/360v6-nowifi-${f}"
+          done
+          ls -lh "${GITHUB_WORKSPACE}/release"
+
+      - name: 上传固件
+        uses: actions/upload-artifact@v4
+        with:
+          name: LEDE-360V6-nowifi-${{ github.run_number }}
+          if-no-files-found: error
+          retention-days: 30
+          path: |
+            bin/targets/qualcommax/ipq60xx/*.bin
+            bin/targets/qualcommax/ipq60xx/*.itb
+            bin/targets/qualcommax/ipq60xx/SHA256.txt
+
+      - name: 失败时上传日志
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ github.run_number }}
+          path: |
+            build.log
+            .config
+          if-no-files-found: ignore
+
+      - name: 发布 Release
+        if: inputs.release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: 360v6-nowifi-${{ github.run_number }}
+          name: 360V6 无WiFi · #${{ github.run_number }}
+          make_latest: true
+          body: |
+            ## 360V6 无 WiFi 固件
+
+            - 机型：Qihoo 360V6（IPQ6000，qualcommax/ipq60xx）
+            - 已剔除：kmod-ath11k-ahb、wpad-openssl、ipq-wifi-qihoo_360v6
+            - 产物：`sysupgrade.bin` 用于系统升级，`initramfs.itb` 供引导/救砖
+
+            刷机前请先备份原厂 mtd 分区。
+          files: |
+            release/*
