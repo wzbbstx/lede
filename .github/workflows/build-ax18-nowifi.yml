@@ -120,6 +120,7 @@ jobs:
         with:
           name: ax18-nowifi-config-${{ github.run_number }}
           path: .config
+          include-hidden-files: true
           if-no-files-found: error
 
       - name: Download packages
