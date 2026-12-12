@@ -89,6 +89,8 @@ jobs:
           make defconfig
 
           # 目标设备校验
+          echo '>> target device symbols:'
+          grep '^CONFIG_TARGET_DEVICE_' .config || true
           grep -q '^CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_cmiot_ax18=y$' .config \
             || { echo 'ERROR: cmiot_ax18 device not selected'; exit 1; }
 
