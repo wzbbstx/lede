@@ -1,0 +1,186 @@
+name: Build AX18 NowiFi
+
+on:
+  workflow_dispatch:
+    inputs:
+      build_ver:
+        description: '构建版本号（可留空）'
+        required: false
+        default: ''
+        type: string
+  push:
+    branches:
+      - master
+    paths:
+      - '.github/workflows/build-ax18-nowifi.yml'
+      - 'ax18-nowifi.config'
+      - 'feeds.conf.default'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ax18-nowifi-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  TARGET_OUT: bin/targets/qualcommax/ipq60xx
+
+jobs:
+  build:
+    name: Build CMIOT AX18 (nowifi)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 420
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: true
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: false
+          swap-storage: true
+
+      - name: Install build dependencies
+        shell: bash
+        run: |
+          set -e
+          export DEBIAN_FRONTEND=noninteractive
+          PKGS="ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl \
+            device-tree-compiler flex gawk gcc-multilib g++-multilib gettext \
+            genisoimage git gperf haveged help2man intltool libc6-dev-i386 \
+            libelf-dev libfuse-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev \
+            libpython3-dev libreadline-dev libssl-dev libtool llvm lrzsz \
+            ninja-build p7zip p7zip-full patch pkgconf python3 \
+            python3-pyelftools python3-setuptools qemu-utils rsync scons \
+            squashfs-tools subversion swig texinfo uglifyjs upx-ucl unzip \
+            vim wget xmlto xxd xz-utils zlib1g-dev"
+          sudo -E apt-get update -qq
+          sudo -E apt-get install -y -qq $PKGS || sudo -E apt-get install -y $PKGS
+          sudo -E apt-get autoremove --purge -y -qq
+          sudo -E apt-get clean
+
+      - name: Prepare feeds (helloworld + rtp2httpd)
+        shell: bash
+        run: |
+          set -e
+          # helloworld 提供 ShadowSocksR Plus+
+          sed -i 's/^#src-git helloworld/src-git helloworld/' feeds.conf.default
+          # rtp2httpd 不在默认源中，追加独立 feed
+          if ! grep -q '^src-git rtp2httpd ' feeds.conf.default; then
+            printf '\nsrc-git rtp2httpd https://github.com/stackia/rtp2httpd.git\n' >> feeds.conf.default
+          fi
+          # easytier / easytier-next / luci-app-easytier-next 已在默认 packages/luci 源中
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate configuration
+        shell: bash
+        run: |
+          set -e
+          cp ax18-nowifi.config .config
+          make defconfig
+
+          # 目标设备校验
+          grep -q '^CONFIG_TARGET_DEVICE_qualcommax_ipq60xx_DEVICE_cmiot_ax18=y$' .config \
+            || { echo 'ERROR: cmiot_ax18 device not selected'; exit 1; }
+
+          # 必需插件校验
+          for p in luci-app-ssr-plus zerotier luci-app-zerotier \
+                   easytier-next luci-app-easytier-next \
+                   rtp2httpd luci-app-rtp2httpd; do
+            grep -q "^CONFIG_PACKAGE_${p}=y$" .config \
+              || { echo "ERROR: plugin ${p} not enabled"; exit 1; }
+          done
+
+          # 无线模块必须全部关闭
+          for p in kmod-ath11k kmod-ath11k-ahb kmod-ath11k-pci \
+                   ath11k-firmware-ipq6018 ipq-wifi-cmiot_ax18 \
+                   kmod-cfg80211 kmod-mac80211 wpad-openssl \
+                   wpad-basic-mbedtls hostapd; do
+            if grep -q "^CONFIG_PACKAGE_${p}=y$" .config; then
+              echo "ERROR: wireless package ${p} is still enabled"
+              exit 1
+            fi
+          done
+
+          echo '>> config OK: AX18 + plugins + nowifi'
+
+      - name: Upload configuration used
+        uses: actions/upload-artifact@v4
+        with:
+          name: ax18-nowifi-config-${{ github.run_number }}
+          path: .config
+          if-no-files-found: error
+
+      - name: Download packages
+        shell: bash
+        run: |
+          set -o pipefail
+          make -s download -j$(nproc) 2>&1 | tail -n 20 || make download -j1 V=s
+
+      - name: Build firmware
+        shell: bash
+        run: |
+          set -o pipefail
+          make -s -j$(nproc) 2>&1 | tail -n 40 || make -j1 V=s
+          echo ">> built files:"
+          ls -1 "$TARGET_OUT"/*cmiot_ax18* 2>/dev/null || true
+
+      - name: Verify and rename to nowifi
+        shell: bash
+        run: |
+          set -e
+          cd "$TARGET_OUT"
+          found=0
+          for f in *cmiot_ax18*; do
+            [ -f "$f" ] || continue
+            found=1
+            case "$f" in
+              *nowifi*) continue ;;
+            esac
+            nf=${f/cmiot_ax18/cmiot_ax18-nowifi}
+            mv "$f" "$nf"
+            echo "renamed: $f -> $nf"
+          done
+          [ "$found" -eq 1 ] || { echo 'ERROR: no cmiot_ax18 firmware found'; exit 1; }
+          sha256sum *nowifi* > sha256sums.txt
+          cat sha256sums.txt
+
+      - name: Upload firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: ax18-nowifi-firmware-${{ github.run_number }}
+          path: |
+            bin/targets/qualcommax/ipq60xx/*nowifi*.bin
+            bin/targets/qualcommax/ipq60xx/*nowifi*.ubi
+            bin/targets/qualcommax/ipq60xx/sha256sums.txt
+          if-no-files-found: error
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ax18-nowifi-${{ github.run_number }}
+          name: "CMIOT AX18 NowiFi #${{ github.run_number }}"
+          body: |
+            固件：CMIOT AX18（qualcommax/ipq60xx，cmiot_ax18）
+            版本：${{ github.event.inputs.build_ver || 'latest' }}
+
+            已移除无线相关模块（ath11k / mac80211 / wpad 等）。
+            已内置插件：ShadowSocksR Plus+、ZeroTier、EasyTier、rtp2httpd。
+
+            文件：
+            - `*-cmiot_ax18-nowifi-squashfs-factory.ubi`：NAND 全新/原厂刷入
+            - `*-cmiot_ax18-nowifi-squashfs-sysupgrade.bin`：OpenWrt 内升级
+          files: |
+            bin/targets/qualcommax/ipq60xx/*nowifi*.bin
+            bin/targets/qualcommax/ipq60xx/*nowifi*.ubi
+            bin/targets/qualcommax/ipq60xx/sha256sums.txt
+          fail_on_unmatched_files: false
